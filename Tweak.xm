@@ -1,4 +1,4 @@
-﻿// Tweak.xm —— Today 自有授权层 v7（在线校验 + 离线兜底 + 远程作废）
+// Tweak.xm —— Today 自有授权层 v7（在线校验 + 离线兜底 + 远程作废）
 //
 // 流程：
 //   启动/验证 → 请求 https://服务器/api/v1/activate?code=&device=
@@ -505,6 +505,9 @@ static void LCHideAppUI(BOOL hide);
 static void LCStartGuard(void);
 static void LCGuardTick(void);
 static void LCShowLock(void);
+static void LCShowLockWindow(void);
+static BOOL LCHasValidLicense(void);
+static void LCUnlock(void);
 
 
 
@@ -524,15 +527,14 @@ static void my_setRootVC(id self, SEL _cmd, UIViewController *vc) {
         return;
     }
     if (vc) { gRealRoot = vc; gRootHost = (UIWindow *)self; }
-    // 锁还没建好时先放行，避免启动期替换根控制器导致崩溃
-    if (!gLockVC) {
-        orig_setRootVC(self, _cmd, vc);
-        return;
+    // 原控制器照常挂载，保证 viewDidLoad / viewWillAppear 等初始化不被跳过
+    orig_setRootVC(self, _cmd, vc);
+    // 立刻用独立的高层级窗口整屏覆盖：App 自己的界面没有任何一帧能透出来
+    if (!gUnlocked) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!gUnlocked) LCShowLockWindow();
+        });
     }
-    gInHook = YES;
-    orig_setRootVC(self, _cmd, gLockVC);
-    gInHook = NO;
-    
     return;
 }
 
@@ -543,6 +545,7 @@ static void (*orig_vwa)(id, SEL, BOOL) = NULL;
 static void my_vwa(id self, SEL _cmd, BOOL animated) {
     if (orig_vwa) orig_vwa(self, _cmd, animated);
     if (gUnlocked) return;
+    if (gLockWin) return;   // 门禁窗口已整屏覆盖，不必再动 App 自己的视图
     if ([self isKindOfClass:[TMPanelCtrl class]]) return;
     UIViewController *vc = (UIViewController *)self;
     if (![vc isKindOfClass:[UIViewController class]]) return;
@@ -694,6 +697,7 @@ static BOOL LCTryAutoUnlock(void) {
 
 static void LCEnsureLockIn(UIViewController *host) {
     if (!host || gUnlocked) return;
+    if (gLockWin) return;   // 门禁窗口已接管，绝不能再把锁屏视图从窗口里挪进 App 视图
     gHostVC = host;
     if (!gLockVC) gLockVC = [[TMPanelCtrl alloc] init];
     if (gLockVC.view.superview != host.view) {
@@ -714,14 +718,27 @@ static void LCUnlock(void) {
     if (gGuard) { [gGuard invalidate]; gGuard = nil; }
     if (gHostVC) {
         for (UIView *v in gHostVC.view.subviews) {
-            if (v == gLockVC.view) continue;
+            if (gLockVC && v == gLockVC.view) continue;
             v.hidden = NO;
         }
     }
-    [gLockVC.view removeFromSuperview];
+    if (gLockVC) [gLockVC.view removeFromSuperview];
+    // 拆除门禁窗口，把 key window 交还给 App
+    if (gLockWin) {
+        gInHook = YES;
+        gLockWin.hidden = YES;
+        gLockWin.rootViewController = nil;
+        gLockWin = nil;
+        gInHook = NO;
+    }
     gLockVC = nil;
+    if (gAppWindow) {
+        gInHook = YES;
+        [gAppWindow makeKeyAndVisible];
+        gInHook = NO;
+    }
     LCStartExpiryWatch();
-    
+    NSLog(@"[T] 已解锁，门禁窗口拆除完毕");
 }
 
 static void LCGuardTick(void) {
@@ -749,6 +766,31 @@ static BOOL LCHasValidLicense(void) {
     return YES;
 }
 
+// ===== 门禁窗口：独立高层级 UIWindow 整屏覆盖 =====
+// 复刻对手 T3TodayGate 的思路：App 自身界面一帧都不许露出，
+// 用户从上电第一眼看到的就是我们的卡密页，所以"安全模块加载中"白屏根本不存在。
+static void LCShowLockWindow(void) {
+    if (gUnlocked || gLockWin) return;
+    if (LCHasValidLicense()) {
+        NSLog(@"[T] 本地卡密有效，直接放行");
+        dispatch_async(dispatch_get_main_queue(), ^{ LCUnlock(); });
+        return;
+    }
+    gInHook = YES;
+    gLockWin = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    gLockWin.windowLevel = UIWindowLevelAlert + 100.0;
+    gLockWin.backgroundColor = [UIColor blackColor];
+    gLockWin.opaque = YES;
+    TMPanelCtrl *vc = [[TMPanelCtrl alloc] init];
+    gLockVC = vc;
+    gLockWin.rootViewController = vc;
+    gLockWin.hidden = NO;
+    [gLockWin makeKeyAndVisible];
+    gInHook = NO;
+    NSLog(@"[T] 门禁窗口已接管 level=%.0f frame=%@",
+          gLockWin.windowLevel, NSStringFromCGRect(gLockWin.frame));
+}
+
 static void LCShowLock(void) {
     if (gUnlocked) return;
     if (LCHasValidLicense()) {        // 有有效卡密 → 直接放行，不显示加载页
@@ -765,13 +807,11 @@ static void (*orig_makeKeyAndVisible)(id, SEL) = NULL;
 
 static void my_makeKeyAndVisible(id self, SEL _cmd) {
     if (orig_makeKeyAndVisible) orig_makeKeyAndVisible(self, _cmd);
-    if (gUnlocked) return;
+    if (gInHook || gUnlocked) return;
+    if (gLockWin) return;
     gAppWindow = (UIWindow *)self;
-    if (gLockVC) { LCHideAppUI(YES); return; }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (gUnlocked || gLockVC) return;
-        LCShowLock();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gUnlocked) LCShowLockWindow();
     });
 }
 
@@ -871,8 +911,7 @@ __attribute__((constructor)) static void todayhook_init(void) {
     
 }
 
-
-#import <Foundation/Foundation.h>
+﻿#import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -912,8 +951,7 @@ __attribute__((constructor)) static void hud_init(void) {
     });
 }
 
-
-#import <Foundation/Foundation.h>
+﻿#import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
 static UIView *gSplash = nil;
@@ -998,4 +1036,3 @@ __attribute__((constructor)) static void k_init(void) {
         });
     }
 }
-

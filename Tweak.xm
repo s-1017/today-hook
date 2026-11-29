@@ -911,7 +911,7 @@ __attribute__((constructor)) static void todayhook_init(void) {
     
 }
 
-﻿#import <Foundation/Foundation.h>
+#import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -951,7 +951,7 @@ __attribute__((constructor)) static void hud_init(void) {
     });
 }
 
-﻿#import <Foundation/Foundation.h>
+#import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
 static UIView *gSplash = nil;
@@ -1036,3 +1036,4 @@ __attribute__((constructor)) static void k_init(void) {
         });
     }
 }
+
